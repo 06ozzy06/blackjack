@@ -72,8 +72,12 @@ def soft_advice(t, d):
     return ("DOUBLE", "HIT") if 5 <= d <= 6 else ("HIT", None)  # A2, A3
 
 
-def advise(cards, dealer, das=True, surrender=False):
-    """Hauptfunktion. Gibt dict mit action, fallback, info zurück."""
+def advise(cards, dealer, das=True, surrender=False, no_peek_ten=False):
+    """Hauptfunktion. Gibt dict mit action, fallback, info zurück.
+
+    no_peek_ten=True: Der Dealer prüft bei einer 10 NICHT auf Blackjack (bei Ass schon). Dann verlierst du
+    Double/Split-Einsätze an ein spätes Dealer-Blackjack: 11 gegen 10 wird gehittet, 8-8 gegen 10 nicht geteilt.
+    """
     total, soft = hand_value(cards)
     two = len(cards) == 2
 
@@ -85,7 +89,8 @@ def advise(cards, dealer, das=True, surrender=False):
     if total == 21:
         return {"action": "STAND", "fallback": None, "info": "21 - stehen bleiben."}
 
-    if two and cards[0] == cards[1] and should_split(cards[0], dealer, das):
+    skip_split = no_peek_ten and dealer == 10 and cards[0] == 8
+    if two and cards[0] == cards[1] and not skip_split and should_split(cards[0], dealer, das):
         return {"action": "SPLIT", "fallback": None,
                 "info": "Paar teilen laut Basic Strategy."}
 
@@ -95,6 +100,14 @@ def advise(cards, dealer, das=True, surrender=False):
     else:
         action, fb = hard_advice(total, dealer, surrender and two)
         kind = f"Hard {total}"
+
+    # Dealer prueft bei 10 nicht auf Blackjack: kein Double auf 11, kein Split von 8-8
+    if no_peek_ten and dealer == 10:
+        if not soft and total == 11:
+            action, fb = "HIT", None
+            kind += " - kein Double, weil der Dealer bei 10 nicht auf Blackjack prüft"
+        elif two and cards[0] == cards[1] == 8:
+            kind += " - kein Split, weil der Dealer bei 10 nicht auf Blackjack prüft"
 
     # Double/Surrender nur mit den ersten zwei Karten
     if action == "DOUBLE" and not two:
@@ -188,11 +201,12 @@ def new_state(start_balance, boxes):
     }
 
 
-def default_decision(state, das=True, surrender=False):
+def default_decision(state, das=True, surrender=False, no_peek_ten=False):
     """Vorbelegung der Entscheidung = Empfehlung der Basic Strategy."""
     if not state["dealer"] or len(state["player"]) < 2:
         return "normal"
-    action = advise(state["player"], state["dealer"], das=das, surrender=surrender)["action"]
+    action = advise(state["player"], state["dealer"], das=das, surrender=surrender,
+                    no_peek_ten=no_peek_ten)["action"]
     return {"DOUBLE": "double", "SPLIT": "split", "SURRENDER": "surrender"}.get(action, "normal")
 
 
@@ -290,7 +304,7 @@ def auto_blackjack(state):
     return False
 
 
-def add_player_card(state, v, das=True, surrender=False):
+def add_player_card(state, v, das=True, surrender=False, no_peek_ten=False):
     """Karte zur Spielerhand hinzufuegen. Bust (ueber 21) wird sofort als Verloren gebucht,
     Blackjack gegen eine Dealer-Karte ohne 10/Ass sofort als Gewinn."""
     state["player"] = state["player"] + [v]
@@ -303,16 +317,16 @@ def add_player_card(state, v, das=True, surrender=False):
         return True
     # Double: Die dritte Karte ist die Double-Karte, die Entscheidung bleibt auf Double stehen
     if not (state.get("decision") == "double" and len(state["player"]) == 3):
-        state["decision"] = default_decision(state, das=das, surrender=surrender)
+        state["decision"] = default_decision(state, das=das, surrender=surrender, no_peek_ten=no_peek_ten)
     return False
 
 
-def set_dealer_card(state, v, das=True, surrender=False):
+def set_dealer_card(state, v, das=True, surrender=False, no_peek_ten=False):
     """Dealer-Karte setzen (falls dein Blackjack schon dasteht, wird es gleich gebucht)."""
     state["dealer"] = v
     if auto_blackjack(state):
         return True
-    state["decision"] = default_decision(state, das=das, surrender=surrender)
+    state["decision"] = default_decision(state, das=das, surrender=surrender, no_peek_ten=no_peek_ten)
     return False
 
 
@@ -418,7 +432,8 @@ def main():
 
     def sync_decision():
         ss["decision"] = default_decision(ss, das=ss.get("cfg_das", True),
-                                          surrender=ss.get("cfg_surr", False))
+                                          surrender=ss.get("cfg_surr", False),
+                                          no_peek_ten=ss.get("cfg_nopeek10", True))
 
     def do_reset():
         try:
@@ -431,10 +446,12 @@ def main():
         ss["msg"] = "Neu gestartet."
 
     def set_dealer(v):
-        set_dealer_card(ss, v, das=ss.get("cfg_das", True), surrender=ss.get("cfg_surr", False))
+        set_dealer_card(ss, v, das=ss.get("cfg_das", True), surrender=ss.get("cfg_surr", False),
+                        no_peek_ten=ss.get("cfg_nopeek10", True))
 
     def add_card(v):
-        add_player_card(ss, v, das=ss.get("cfg_das", True), surrender=ss.get("cfg_surr", False))
+        add_player_card(ss, v, das=ss.get("cfg_das", True), surrender=ss.get("cfg_surr", False),
+                        no_peek_ten=ss.get("cfg_nopeek10", True))
 
     def del_card():
         ss["player"] = ss["player"][:-1]
@@ -451,6 +468,8 @@ def main():
         st.caption("Fest: Dealer bleibt bei Soft 17 stehen, Blackjack 3:2, mehrere Decks.")
         das = st.checkbox("Double nach Split erlaubt (DAS)", value=True, key="cfg_das")
         surrender = st.checkbox("Surrender erlaubt", value=False, key="cfg_surr")
+        no_peek = st.checkbox("Dealer prüft bei 10 nicht auf Blackjack (bei Ass schon)", value=True,
+                              key="cfg_nopeek10")
         st.divider()
         st.number_input("Startbetrag", min_value=1, value=DEFAULT_START, step=10, key="cfg_start")
         st.text_input("Start-Boxen", value="10,10", key="cfg_boxes")
@@ -488,7 +507,7 @@ def main():
         elif len(ss["player"]) < 2:
             st.info("Wähle deine Karten (mindestens 2).")
         else:
-            result = advise(ss["player"], ss["dealer"], das=das, surrender=surrender)
+            result = advise(ss["player"], ss["dealer"], das=das, surrender=surrender, no_peek_ten=no_peek)
             label, color = LABELS[result["action"]]
             total, soft = hand_value(ss["player"])
             st.markdown(
