@@ -301,7 +301,9 @@ def add_player_card(state, v, das=True, surrender=False):
         return True
     if auto_blackjack(state):
         return True
-    state["decision"] = default_decision(state, das=das, surrender=surrender)
+    # Double: Die dritte Karte ist die Double-Karte, die Entscheidung bleibt auf Double stehen
+    if not (state.get("decision") == "double" and len(state["player"]) == 3):
+        state["decision"] = default_decision(state, das=das, surrender=surrender)
     return False
 
 
