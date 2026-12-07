@@ -109,8 +109,9 @@ def advise(cards, dealer, das=True, surrender=False):
 #
 # Grundidee: Die Summe aller Boxen ist der Gewinn, den du noch holen willst.
 # Einsatz = erste + letzte Box. Nach jeder Hand wird der Nettogewinn/-verlust (net) so verbucht:
-#   net >= Einsatz   -> Hand gewonnen: erste und letzte Box streichen (Mehrgewinn bleibt auf dem Konto)
-#   0 < net < Einsatz-> Teilgewinn: erste Box um net verkleinern
+#   net >= Einsatz   -> Hand gewonnen: erste und letzte Box streichen, Mehrgewinn (net - Einsatz) von den
+#                       restlichen Boxen abziehen
+#   0 < net < Einsatz-> Teilgewinn: net von den vorderen Boxen abziehen
 #   net == 0         -> nichts aendert sich
 #   net < 0          -> Verlust: neue Box in Hoehe des Verlusts hinten anhaengen
 
@@ -195,6 +196,19 @@ def default_decision(state, das=True, surrender=False):
     return {"DOUBLE": "double", "SPLIT": "split", "SURRENDER": "surrender"}.get(action, "normal")
 
 
+def apply_surplus(boxes, amount):
+    """Zieht einen Gewinn von den vorderen Boxen ab (Rest geht auf die naechste Box). Leere Liste = Ziel erreicht."""
+    boxes = list(boxes)
+    while amount > 1e-9 and boxes:
+        if boxes[0] > amount + 1e-9:
+            boxes[0] -= amount
+            amount = 0
+        else:
+            amount -= boxes[0]
+            boxes.pop(0)
+    return boxes
+
+
 def play_round(state, results=None):
     """Bucht eine Hand mit der gewaehlten Entscheidung (state['decision'])."""
     bet = next_bet(state["boxes"])
@@ -224,23 +238,27 @@ def play_round(state, results=None):
     state["balance"] += net
 
     boxes = list(state["boxes"])
-    if net >= bet - 1e-9:  # Hand gewonnen
+    if net >= bet - 1e-9:  # Hand gewonnen: erste und letzte Box streichen, Mehrgewinn verrechnen
         boxes = boxes[1:-1] if len(boxes) >= 2 else []
+        surplus = net - bet
+        boxes = apply_surplus(boxes, surplus)
         msg = f"Hand gewonnen: +{fmt(net)}. Erste und letzte Box gestrichen."
+        if surplus > 1e-9:
+            msg += f" Mehrgewinn {fmt(surplus)} auf die restlichen Boxen angerechnet."
     elif net < -1e-9:  # Verlust
         boxes.append(-net)
         msg = f"Verlust {fmt(-net)}: neue Box mit {fmt(-net)} dazu."
-    elif net > 1e-9:  # Teilgewinn
-        boxes[0] = boxes[0] - net
-        if boxes[0] <= 1e-9:
-            boxes.pop(0)
-        msg = f"Teilgewinn +{fmt(net)}: erste Box um {fmt(net)} verkleinert."
+    elif net > 1e-9:  # Teilgewinn: auf die erste(n) Box(en) anrechnen
+        boxes = apply_surplus(boxes, net)
+        msg = f"Teilgewinn +{fmt(net)}: von den ersten Boxen abgezogen."
     else:
         msg = "Ausgang ±0: Boxen unverändert."
 
     if not boxes:  # alle Boxen gewonnen -> Durchgang beendet
         profit = state["balance"] - state["cycle_start"]
-        msg = (f"Alle Boxen gewonnen! {fmt(profit)} Gewinn in diesem Durchgang - "
+        target = sum(state["start_boxes"])
+        extra = f" (davon {fmt(profit - target)} über dem Ziel)" if profit - target > 1e-9 else ""
+        msg = (f"Alle Boxen gewonnen! {fmt(profit)} Gewinn in diesem Durchgang{extra} - "
                f"neuer Startbetrag: {fmt(state['balance'])}")
         boxes = list(state["start_boxes"])
         state["cycle_start"] = state["balance"]
@@ -527,8 +545,8 @@ def main():
                 if decision == "normal":
                     st.button("🂡 Blackjack 3:2", key="r_bj", on_click=play_round, args=(ss, ["blackjack"]))
         st.button("↩ Rückgängig", key="r_undo", on_click=undo_round, args=(ss,))
-        st.caption("Gewinn ab Einsatzhöhe streicht erste und letzte Box. Verlust fügt eine neue Box in "
-                   "Höhe des Verlusts dazu.")
+        st.caption("Gewinn ab Einsatzhöhe streicht erste und letzte Box, ein Mehrgewinn wird von den "
+                   "restlichen Boxen abgezogen. Verlust fügt eine neue Box in Höhe des Verlusts dazu.")
 
         if ss["msg"]:
             st.success(ss["msg"])
