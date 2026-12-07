@@ -261,6 +261,18 @@ def play_round(state, results=None):
     state["decision"] = "normal"
 
 
+def add_player_card(state, v, das=True, surrender=False):
+    """Karte zur Spielerhand hinzufuegen. Bei Bust (ueber 21) wird die Hand sofort als Verloren gebucht."""
+    state["player"] = state["player"] + [v]
+    total, _ = hand_value(state["player"])
+    if total > 21 and state.get("decision", "normal") in ("normal", "double"):
+        play_round(state, ["loss"])
+        state["msg"] = "BUST - automatisch als Verloren gebucht. " + state["msg"]
+        return True
+    state["decision"] = default_decision(state, das=das, surrender=surrender)
+    return False
+
+
 def undo_round(state):
     if not state["history"]:
         return
@@ -380,8 +392,7 @@ def main():
         sync_decision()
 
     def add_card(v):
-        ss["player"] = ss["player"] + [v]
-        sync_decision()
+        add_player_card(ss, v, das=ss.get("cfg_das", True), surrender=ss.get("cfg_surr", False))
 
     def del_card():
         ss["player"] = ss["player"][:-1]
@@ -448,7 +459,7 @@ def main():
             st.write(f"Deine Hand: **{total}**{' (soft)' if soft else ''}  |  {result['info']}")
             st.caption("Insurance und Side Bets: immer Nein.")
 
-        st.caption("Deine Karten antippen (10 = auch Bube, Dame, König):")
+        st.caption("Deine Karten antippen (10 = auch Bube, Dame, König). Bust wird automatisch als Verloren gebucht:")
         with btn_row():
             for lab, v in CARD_CHOICES:
                 st.button(lab, key=f"p{v}", on_click=add_card, args=(v,))
