@@ -106,6 +106,22 @@ def advise(cards, dealer, das=True, surrender=False):
 
 
 # ---------------------------------------------------------------- Einsatz (Labouchere-Boxen)
+#
+# Grundidee: Die Summe aller Boxen ist der Gewinn, den du noch holen willst.
+# Einsatz = erste + letzte Box. Nach jeder Hand wird der Nettogewinn/-verlust (net) so verbucht:
+#   net >= Einsatz   -> Hand gewonnen: erste und letzte Box streichen (Mehrgewinn bleibt auf dem Konto)
+#   0 < net < Einsatz-> Teilgewinn: erste Box um net verkleinern
+#   net == 0         -> nichts aendert sich
+#   net < 0          -> Verlust: neue Box in Hoehe des Verlusts hinten anhaengen
+
+DECISIONS = {
+    "normal": "Normal (Hit/Stand)",
+    "double": "Double",
+    "split": "Split",
+    "surrender": "Surrender",
+}
+OUTCOMES = {"win": "Gewonnen", "loss": "Verloren", "push": "Push"}
+UNIT = {"win": 1.0, "loss": -1.0, "push": 0.0, "blackjack": 1.5}
 
 
 def fmt(x):
@@ -138,6 +154,21 @@ def next_bet(boxes):
     return boxes[0] + boxes[-1]
 
 
+def stake_for(bet, decision):
+    """Gesamter Einsatz dieser Hand: Double und Split setzen doppelt so viel Geld ein."""
+    return bet * 2 if decision in ("double", "split") else bet
+
+
+def compute_net(bet, decision, results):
+    """Nettoergebnis einer Hand in Geld. results: Liste von 'win'/'loss'/'push'/'blackjack'."""
+    if decision == "surrender":
+        return -bet / 2
+    if decision == "split":
+        return bet * sum(UNIT[r] for r in results)
+    mult = 2 if decision == "double" else 1
+    return bet * mult * UNIT[results[0]]
+
+
 def new_state(start_balance, boxes):
     return {
         "dealer": None,
@@ -150,15 +181,33 @@ def new_state(start_balance, boxes):
         "history": [],
         "log": [],
         "msg": "",
+        "decision": "normal",
+        "split1": "win",
+        "split2": "win",
     }
 
 
-def apply_round(state, result):
-    """result: 'win' | 'loss' | 'push' | 'blackjack'. Double-Haken: state['double_flag']."""
+def default_decision(state, das=True, surrender=False):
+    """Vorbelegung der Entscheidung = Empfehlung der Basic Strategy."""
+    if not state["dealer"] or len(state["player"]) < 2:
+        return "normal"
+    action = advise(state["player"], state["dealer"], das=das, surrender=surrender)["action"]
+    return {"DOUBLE": "double", "SPLIT": "split", "SURRENDER": "surrender"}.get(action, "normal")
+
+
+def play_round(state, results=None):
+    """Bucht eine Hand mit der gewaehlten Entscheidung (state['decision'])."""
     bet = next_bet(state["boxes"])
     if bet <= 0:
         return
-    double = bool(state.get("double_flag", False)) and result in ("win", "loss")
+    decision = state.get("decision", "normal")
+    if results is None:
+        if decision == "split":
+            results = [state.get("split1", "win"), state.get("split2", "win")]
+        else:
+            results = []
+    if decision not in ("surrender", "split") and not results:
+        return
 
     state["history"].append({
         "boxes": list(state["boxes"]),
@@ -168,38 +217,48 @@ def apply_round(state, result):
         "dealer": state["dealer"],
         "player": list(state["player"]),
         "msg": state["msg"],
+        "decision": decision,
     })
 
-    mult = 2 if double else 1
-    msg = ""
-    if result == "push":
-        label = "Push"
-        msg = "Push: Einsatz zurück, Boxen unverändert."
-    elif result in ("win", "blackjack"):
-        gain = bet * (1.5 if result == "blackjack" else mult)
-        state["balance"] += gain
-        boxes = state["boxes"]
-        state["boxes"] = boxes[1:-1] if len(boxes) >= 2 else []
-        label = "Blackjack 3:2" if result == "blackjack" else ("Gewonnen (Double)" if double else "Gewonnen")
-        msg = f"Gewinn {fmt(gain)}"
-        if not state["boxes"]:
-            profit = state["balance"] - state["cycle_start"]
-            msg = (f"Alle Boxen gewonnen! {fmt(profit)} Gewinn in diesem Durchgang - "
-                   f"neuer Startbetrag: {fmt(state['balance'])}")
-            state["boxes"] = list(state["start_boxes"])
-            state["cycle_start"] = state["balance"]
-    else:  # loss
-        lost = bet * mult
-        state["balance"] -= lost
-        state["boxes"] = state["boxes"] + [lost]
-        label = "Verloren (Double)" if double else "Verloren"
-        msg = f"Verlust {fmt(lost)}: neue Box {fmt(lost)} dazu."
+    net = compute_net(bet, decision, results)
+    state["balance"] += net
 
-    state["log"].append(f"{label} | Einsatz {fmt(bet)} | Kontostand {fmt(state['balance'])}")
+    boxes = list(state["boxes"])
+    if net >= bet - 1e-9:  # Hand gewonnen
+        boxes = boxes[1:-1] if len(boxes) >= 2 else []
+        msg = f"Hand gewonnen: +{fmt(net)}. Erste und letzte Box gestrichen."
+    elif net < -1e-9:  # Verlust
+        boxes.append(-net)
+        msg = f"Verlust {fmt(-net)}: neue Box mit {fmt(-net)} dazu."
+    elif net > 1e-9:  # Teilgewinn
+        boxes[0] = boxes[0] - net
+        if boxes[0] <= 1e-9:
+            boxes.pop(0)
+        msg = f"Teilgewinn +{fmt(net)}: erste Box um {fmt(net)} verkleinert."
+    else:
+        msg = "Ausgang ±0: Boxen unverändert."
+
+    if not boxes:  # alle Boxen gewonnen -> Durchgang beendet
+        profit = state["balance"] - state["cycle_start"]
+        msg = (f"Alle Boxen gewonnen! {fmt(profit)} Gewinn in diesem Durchgang - "
+               f"neuer Startbetrag: {fmt(state['balance'])}")
+        boxes = list(state["start_boxes"])
+        state["cycle_start"] = state["balance"]
+    state["boxes"] = boxes
+
+    if decision == "surrender":
+        what = "Surrender"
+    elif decision == "split":
+        what = "Split (" + " / ".join(OUTCOMES.get(r, r) for r in results) + ")"
+    else:
+        word = "Blackjack 3:2" if results[0] == "blackjack" else OUTCOMES[results[0]]
+        what = word + (" (Double)" if decision == "double" else "")
+    state["log"].append(f"{what} | Einsatz {fmt(stake_for(bet, decision))} | Netto {fmt(net)} | "
+                        f"Kontostand {fmt(state['balance'])}")
     state["msg"] = msg
     state["dealer"] = None
     state["player"] = []
-    state["double_flag"] = False
+    state["decision"] = "normal"
 
 
 def undo_round(state):
@@ -212,17 +271,17 @@ def undo_round(state):
     state["log"] = state["log"][:snap["log_len"]]
     state["dealer"] = snap["dealer"]
     state["player"] = snap["player"]
+    state["decision"] = snap["decision"]
     state["msg"] = "Letzte Runde rückgängig gemacht."
-    state["double_flag"] = False
 
 
-def warnings_for(state, limit, stop_loss):
+def warnings_for(state, stake, bet, limit, stop_loss):
+    """stake = Geld, das in dieser Hand im Spiel ist; bet = Einsatz pro Hand (Tischlimit)."""
     w = []
-    bet = next_bet(state["boxes"])
-    if bet > state["balance"]:
-        w.append("Der nächste Einsatz ist größer als dein Kontostand!")
+    if stake > state["balance"]:
+        w.append("Der Einsatz dieser Hand ist größer als dein Kontostand!")
     if limit and bet > limit:
-        w.append(f"Der nächste Einsatz liegt über dem Tischlimit ({fmt(limit)})!")
+        w.append(f"Der Einsatz liegt über dem Tischlimit ({fmt(limit)})!")
     if stop_loss and state["balance"] <= state["start_balance"] - stop_loss:
         w.append(f"Verlustlimit erreicht (Startbetrag minus {fmt(stop_loss)}). Zeit für eine Pause!")
     return w
@@ -253,7 +312,6 @@ CSS = """
 .bj-card.back{background:#8a9aa3;border:2px solid #5d6b73}
 .bj-box{min-width:52px;height:60px;padding:0 6px;border-radius:8px;background:#15607f;color:#fff;display:flex;
   align-items:center;justify-content:center;font-size:1.2rem;font-weight:700;border:2px solid #0b3a4d}
-.bj-box.next{border-color:#e08a00;box-shadow:0 0 0 2px #e08a00}
 .bj-title{font-weight:700;font-size:1.1rem;text-align:center;margin-bottom:2px}
 </style>
 """
@@ -297,11 +355,15 @@ def main():
             ss[k] = v
 
     def btn_row():
-        """Horizontale, umbrechende Zeile für Buttons (faellt bei alten Versionen auf normal zurück)."""
+        """Horizontale, umbrechende Zeile für Buttons (fällt bei alten Versionen auf normal zurück)."""
         try:
             return st.container(horizontal=True)
         except TypeError:
             return st.container()
+
+    def sync_decision():
+        ss["decision"] = default_decision(ss, das=ss.get("cfg_das", True),
+                                          surrender=ss.get("cfg_surr", False))
 
     def do_reset():
         try:
@@ -311,32 +373,35 @@ def main():
             return
         for k, v in new_state(float(ss["cfg_start"]), boxes).items():
             ss[k] = v
-        ss["double_flag"] = False
         ss["msg"] = "Neu gestartet."
 
     def set_dealer(v):
         ss["dealer"] = v
+        sync_decision()
 
     def add_card(v):
         ss["player"] = ss["player"] + [v]
+        sync_decision()
 
     def del_card():
         ss["player"] = ss["player"][:-1]
+        sync_decision()
 
     def new_hand():
         ss["dealer"] = None
         ss["player"] = []
+        ss["decision"] = "normal"
 
     # ---- Seitenleiste
     with st.sidebar:
         st.header("Einstellungen")
         st.caption("Fest: Dealer bleibt bei Soft 17 stehen, Blackjack 3:2, mehrere Decks.")
-        das = st.checkbox("Double nach Split erlaubt (DAS)", value=True)
-        surrender = st.checkbox("Surrender erlaubt", value=False)
+        das = st.checkbox("Double nach Split erlaubt (DAS)", value=True, key="cfg_das")
+        surrender = st.checkbox("Surrender erlaubt", value=False, key="cfg_surr")
         st.divider()
         st.number_input("Startbetrag", min_value=1, value=DEFAULT_START, step=10, key="cfg_start")
         st.text_input("Start-Boxen", value="10,10", key="cfg_boxes")
-        limit = st.number_input("Tischlimit (Einsatz)", min_value=0, value=500, step=50)
+        limit = st.number_input("Tischlimit (Einsatz pro Hand)", min_value=0, value=500, step=50)
         stop_loss = st.number_input("Verlustlimit (ab Startbetrag)", min_value=0, value=50, step=10)
         st.button("Neu starten (Einstellungen übernehmen)", on_click=do_reset)
 
@@ -400,22 +465,41 @@ def main():
         boxes_html = "".join(f"<div class='bj-box'>{fmt(b).replace(',-', '')}</div>" for b in ss["boxes"])
         st.markdown(f"<div class='bj-row'>{boxes_html}</div>", unsafe_allow_html=True)
         bet = next_bet(ss["boxes"])
-        st.markdown(f"<div style='font-size:1.4rem;font-weight:700'>Nächster Einsatz: {fmt(bet)}</div>",
+        st.markdown(f"<div style='font-size:1.3rem;font-weight:700'>Einsatz laut Boxen: {fmt(bet)}</div>",
                     unsafe_allow_html=True)
-        st.caption("Einsatz = erste + letzte Box. Gewonnen streicht beide, Verloren fügt eine neue Box dazu.")
 
-        st.checkbox("Double gespielt (Einsatz x2)", key="double_flag")
-        with btn_row():
-            st.button("✅ Gewonnen", key="r_win", on_click=apply_round, args=(ss, "win"))
-            st.button("❌ Verloren", key="r_loss", on_click=apply_round, args=(ss, "loss"))
-        with btn_row():
-            st.button("➖ Push", key="r_push", on_click=apply_round, args=(ss, "push"))
-            st.button("🂡 Blackjack 3:2", key="r_bj", on_click=apply_round, args=(ss, "blackjack"))
-            st.button("↩ Rückgängig", key="r_undo", on_click=undo_round, args=(ss,))
+        st.radio("Meine Entscheidung (vorbelegt mit der Empfehlung)", list(DECISIONS),
+                 format_func=lambda k: DECISIONS[k], key="decision", horizontal=True)
+        decision = ss["decision"]
+        stake = stake_for(bet, decision)
+        if decision == "double":
+            st.write(f"Einsatz dieser Hand: **{fmt(stake)}** (Double)")
+        elif decision == "split":
+            st.write(f"Einsatz dieser Hand: **{fmt(stake)}** (2 Hände à {fmt(bet)})")
+        elif decision == "surrender":
+            st.write(f"Verlust beim Aufgeben: **{fmt(bet / 2)}** (halber Einsatz)")
+
+        if decision == "split":
+            c1, c2 = st.columns(2)
+            c1.radio("Hand 1", list(OUTCOMES), format_func=lambda k: OUTCOMES[k], key="split1")
+            c2.radio("Hand 2", list(OUTCOMES), format_func=lambda k: OUTCOMES[k], key="split2")
+            st.button("Split-Ergebnis buchen", key="r_split", on_click=play_round, args=(ss,))
+        elif decision == "surrender":
+            st.button("Aufgegeben - buchen", key="r_surr", on_click=play_round, args=(ss,))
+        else:
+            with btn_row():
+                st.button("✅ Gewonnen", key="r_win", on_click=play_round, args=(ss, ["win"]))
+                st.button("❌ Verloren", key="r_loss", on_click=play_round, args=(ss, ["loss"]))
+                st.button("➖ Push", key="r_push", on_click=play_round, args=(ss, ["push"]))
+                if decision == "normal":
+                    st.button("🂡 Blackjack 3:2", key="r_bj", on_click=play_round, args=(ss, ["blackjack"]))
+        st.button("↩ Rückgängig", key="r_undo", on_click=undo_round, args=(ss,))
+        st.caption("Gewinn ab Einsatzhöhe streicht erste und letzte Box. Verlust fügt eine neue Box in "
+                   "Höhe des Verlusts dazu.")
 
         if ss["msg"]:
             st.success(ss["msg"])
-        for w in warnings_for(ss, limit, stop_loss):
+        for w in warnings_for(ss, stake, bet, limit, stop_loss):
             st.warning(w)
         if ss["log"]:
             with st.expander("Verlauf (letzte 10 Runden)"):
