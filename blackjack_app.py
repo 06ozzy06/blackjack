@@ -247,6 +247,7 @@ def play_round(state, results=None):
         "balance": state["balance"],
         "cycle_start": state["cycle_start"],
         "log_len": len(state["log"]),
+        "rounds_len": len(state["rounds"]),
         "dealer": state["dealer"],
         "player": list(state["player"]),
         "msg": state["msg"],
@@ -280,6 +281,8 @@ def play_round(state, results=None):
         msg = (f"Alle Boxen gewonnen! {fmt(profit)} Gewinn in diesem Durchgang{extra} - "
                f"neuer Startbetrag: {fmt(state['balance'])}")
         boxes = list(state["start_boxes"])
+        nr = state["rounds"][-1]["n"] + 1 if state["rounds"] else 1
+        state["rounds"] = (state["rounds"] + [{"n": nr, "net": round(profit, 2), "tag": ""}])[-30:]
         state["cycle_start"] = state["balance"]
     state["boxes"] = boxes
 
@@ -292,11 +295,6 @@ def play_round(state, results=None):
         what = word + (" (Double)" if decision == "double" else "")
     state["log"].append(f"{what} | Einsatz {fmt(stake_for(bet, decision))} | Netto {fmt(net)} | "
                         f"Kontostand {fmt(state['balance'])}")
-    tag = {"surrender": "Su", "split": "S", "double": "D"}.get(decision, "")
-    if decision == "normal" and results[0] == "blackjack":
-        tag = "BJ"
-    nr = state["rounds"][-1]["n"] + 1 if state["rounds"] else 1
-    state["rounds"] = (state["rounds"] + [{"n": nr, "net": round(net, 2), "tag": tag}])[-30:]
     state["msg"] = msg
     state["dealer"] = None
     state["player"] = []
@@ -348,7 +346,7 @@ def undo_round(state):
     state["balance"] = snap["balance"]
     state["cycle_start"] = snap["cycle_start"]
     state["log"] = state["log"][:snap["log_len"]]
-    state["rounds"] = state["rounds"][:-1]
+    state["rounds"] = state["rounds"][:snap.get("rounds_len", len(state["rounds"]))]
     state["dealer"] = snap["dealer"]
     state["player"] = snap["player"]
     state["decision"] = snap["decision"]
@@ -488,19 +486,19 @@ def short_money(x):
     return sign + fmt(abs(x)).replace(",-", "")
 
 
-def rounds_strip_html(rounds, slots=STRIP_SLOTS):
-    """Kleine Boxen: gewonnen = gruen, verloren = rot, +-0 = grau. Zeigt die letzten `slots` Runden."""
-    shown = rounds[-slots:]
+def rounds_strip_html(rounds, live_net=0.0, slots=STRIP_SLOTS):
+    """Eine Runde = ein kompletter Durchgang (alle Boxen gewonnen, Gewinn gruen).
+    Die laufende Runde ist orange umrandet und zeigt den aktuellen Stand des Durchgangs."""
+    done = rounds[-(slots - 1):]
     cells = []
-    for r in shown:
-        cls = "win" if r["net"] > 1e-9 else "loss" if r["net"] < -1e-9 else "push"
-        tag = f"<span class='t'>{r['tag']}</span>" if r["tag"] else ""
-        cells.append(f"<div class='bj-r {cls}'><span class='n'>R{r['n']}</span>"
-                     f"<span class='v'>{short_money(r['net'])}</span>{tag}</div>")
-    next_n = (shown[-1]["n"] if shown else 0) + 1
-    for i in range(slots - len(shown)):
-        cls = "empty now" if i == 0 else "empty"
-        cells.append(f"<div class='bj-r {cls}'><span class='n'>R{next_n + i}</span></div>")
+    for r in done:
+        cells.append(f"<div class='bj-r win'><span class='n'>R{r['n']}</span>"
+                     f"<span class='v'>{short_money(r['net'])}</span></div>")
+    now_n = (rounds[-1]["n"] if rounds else 0) + 1
+    cells.append(f"<div class='bj-r empty now'><span class='n'>R{now_n}</span>"
+                 f"<span class='v'>{short_money(live_net)}</span></div>")
+    for i in range(slots - len(cells)):
+        cells.append(f"<div class='bj-r empty'><span class='n'>R{now_n + 1 + i}</span></div>")
     return "<div class='bj-rounds'>" + "".join(cells) + "</div>"
 
 
@@ -530,12 +528,11 @@ CSS = """
 .bj-box{min-width:52px;height:60px;padding:0 6px;border-radius:8px;background:#15607f;color:#fff;display:flex;
   align-items:center;justify-content:center;font-size:1.2rem;font-weight:700;border:2px solid #0b3a4d}
 .bj-title{font-weight:700;font-size:1.1rem;text-align:center;margin-bottom:2px}
-.bj-rounds{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin:4px 0 10px 0}
-.bj-r{height:52px;border-radius:7px;display:flex;flex-direction:column;align-items:center;
-  justify-content:center;color:#fff;font-size:.72rem;line-height:1.2;position:relative;border:2px solid transparent}
+.bj-rounds{display:flex;flex-wrap:wrap;gap:4px;margin:2px 0 8px 0}
+.bj-r{width:42px;height:32px;border-radius:5px;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;color:#fff;font-size:.6rem;line-height:1.1;border:2px solid transparent}
 .bj-r .n{opacity:.85;font-weight:600}
-.bj-r .v{font-weight:700;font-size:.8rem}
-.bj-r .t{position:absolute;top:-8px;right:-4px;background:#222;color:#fff;border-radius:6px;padding:0 4px;font-size:.6rem}
+.bj-r .v{font-weight:700;font-size:.66rem}
 .bj-r.win{background:#2e8b57}
 .bj-r.loss{background:#d9534f}
 .bj-r.push{background:#8a9aa3}
@@ -651,7 +648,7 @@ def main():
         st.text_input("Start-Boxen", value="10,10", key="cfg_boxes")
         limit = st.number_input("Tischlimit (Einsatz pro Hand)", min_value=0, value=500, step=50)
         stop_loss = st.number_input("Verlustlimit (ab Startbetrag)", min_value=0, value=50, step=10)
-        round_limit = st.number_input("Rundenlimit pro Sitzung (0 = aus)", min_value=0, value=0, step=5)
+        round_limit = st.number_input("Rundenlimit (fertige Runden, 0 = aus)", min_value=0, value=0, step=5)
         st.button("Neu starten (Einstellungen übernehmen)", on_click=do_reset)
         st.divider()
         st.subheader("Spielstand")
@@ -724,7 +721,7 @@ def main():
                  f"Im Spiel: **{fmt(in_play)}**")
         st.caption(f"Kontostand inkl. Einsatz: {fmt(ss['balance'])} "
                    f"({'+' if diff >= 0 else ''}{fmt(diff)} seit Start)")
-        st.markdown(rounds_strip_html(ss["rounds"]), unsafe_allow_html=True)
+        st.markdown(rounds_strip_html(ss["rounds"], ss["balance"] - ss["cycle_start"]), unsafe_allow_html=True)
         boxes_html = "".join(f"<div class='bj-box'>{fmt(b).replace(',-', '')}</div>" for b in ss["boxes"])
         st.markdown(f"<div class='bj-row'>{boxes_html}</div>", unsafe_allow_html=True)
         st.markdown(f"<div style='font-size:1.3rem;font-weight:700'>Einsatz laut Boxen: {fmt(bet)}</div>",
@@ -767,7 +764,7 @@ def main():
         if round_limit and played >= round_limit:
             st.warning(f"Rundenlimit erreicht ({played} von {round_limit}). Zeit für eine Pause!")
         if ss["log"]:
-            with st.expander("Verlauf (letzte 10 Runden)"):
+            with st.expander("Verlauf (letzte 10 Hände)"):
                 for line in reversed(ss["log"][-10:]):
                     st.text(line)
 
