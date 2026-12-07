@@ -510,12 +510,17 @@ def main():
     # ---- Einsatz
     with c_bet:
         st.markdown("<div class='bj-title'>EINSATZ</div>", unsafe_allow_html=True)
-        st.write(f"Start: **{fmt(ss['start_balance'])}**  |  Kontostand: **{fmt(ss['balance'])}**  "
-                 f"({'+' if ss['balance'] >= ss['start_balance'] else ''}"
-                 f"{fmt(ss['balance'] - ss['start_balance'])})")
+        bet = next_bet(ss["boxes"])
+        stake = stake_for(bet, ss["decision"])
+        # Wie im Casino: Sobald die Hand laeuft (Karten gewaehlt), liegt der Einsatz auf dem Tisch
+        in_play = stake if (ss["dealer"] or ss["player"]) else 0
+        diff = ss["balance"] - ss["start_balance"]
+        st.write(f"Start: **{fmt(ss['start_balance'])}**  |  Kasse: **{fmt(ss['balance'] - in_play)}**  |  "
+                 f"Im Spiel: **{fmt(in_play)}**")
+        st.caption(f"Kontostand inkl. Einsatz: {fmt(ss['balance'])} "
+                   f"({'+' if diff >= 0 else ''}{fmt(diff)} seit Start)")
         boxes_html = "".join(f"<div class='bj-box'>{fmt(b).replace(',-', '')}</div>" for b in ss["boxes"])
         st.markdown(f"<div class='bj-row'>{boxes_html}</div>", unsafe_allow_html=True)
-        bet = next_bet(ss["boxes"])
         st.markdown(f"<div style='font-size:1.3rem;font-weight:700'>Einsatz laut Boxen: {fmt(bet)}</div>",
                     unsafe_allow_html=True)
 
