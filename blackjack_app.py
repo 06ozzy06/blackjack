@@ -2,9 +2,13 @@
 
 Regeln (fest): mehrere Decks, Dealer bleibt bei Soft 17 stehen, Blackjack zahlt 3:2.
 Einstellbar in der Seitenleiste: Double nach Split (DAS), Surrender, Startbetrag, Start-Boxen, Limits.
+Spielstand: wird automatisch in der Adresszeile gespeichert (Seite neu laden ist ok) und kann als Datei gesichert werden.
 """
+import base64
 import hmac
+import json
 import re
+import zlib
 
 # ---------------------------------------------------------------- Strategie
 
@@ -194,6 +198,7 @@ def new_state(start_balance, boxes):
         "cycle_start": start_balance,
         "history": [],
         "log": [],
+        "rounds": [],
         "msg": "",
         "decision": "normal",
         "split1": "win",
@@ -287,6 +292,11 @@ def play_round(state, results=None):
         what = word + (" (Double)" if decision == "double" else "")
     state["log"].append(f"{what} | Einsatz {fmt(stake_for(bet, decision))} | Netto {fmt(net)} | "
                         f"Kontostand {fmt(state['balance'])}")
+    tag = {"surrender": "Su", "split": "S", "double": "D"}.get(decision, "")
+    if decision == "normal" and results[0] == "blackjack":
+        tag = "BJ"
+    nr = state["rounds"][-1]["n"] + 1 if state["rounds"] else 1
+    state["rounds"] = (state["rounds"] + [{"n": nr, "net": round(net, 2), "tag": tag}])[-30:]
     state["msg"] = msg
     state["dealer"] = None
     state["player"] = []
@@ -338,6 +348,7 @@ def undo_round(state):
     state["balance"] = snap["balance"]
     state["cycle_start"] = snap["cycle_start"]
     state["log"] = state["log"][:snap["log_len"]]
+    state["rounds"] = state["rounds"][:-1]
     state["dealer"] = snap["dealer"]
     state["player"] = snap["player"]
     state["decision"] = snap["decision"]
@@ -354,6 +365,143 @@ def warnings_for(state, stake, bet, limit, stop_loss):
     if stop_loss and state["balance"] <= state["start_balance"] - stop_loss:
         w.append(f"Verlustlimit erreicht (Startbetrag minus {fmt(stop_loss)}). Zeit für eine Pause!")
     return w
+
+
+# ---------------------------------------------------------------- Speichern / Laden
+
+SAVE_VERSION = 1
+MAX_SAVE_CHARS = 20000
+TAGS = ("", "BJ", "D", "S", "Su")
+
+
+def snapshot(state):
+    """Alles, was nach einem Neuladen wieder da sein soll (kompakt, ohne Rückgängig-Verlauf)."""
+    return {
+        "v": SAVE_VERSION,
+        "boxes": [round(float(x), 2) for x in state["boxes"]],
+        "start_boxes": [round(float(x), 2) for x in state["start_boxes"]],
+        "start_balance": round(float(state["start_balance"]), 2),
+        "balance": round(float(state["balance"]), 2),
+        "cycle_start": round(float(state["cycle_start"]), 2),
+        "dealer": state["dealer"],
+        "player": list(state["player"]),
+        "decision": state["decision"],
+        "rounds": [{"n": int(r["n"]), "net": round(float(r["net"]), 2), "tag": r["tag"]}
+                   for r in state["rounds"][-30:]],
+        "log": [str(x) for x in state["log"][-15:]],
+    }
+
+
+def _num(x, lo=-1e9, hi=1e9):
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        raise ValueError("Zahl erwartet")
+    x = float(x)
+    if not (lo <= x <= hi):  # schliesst auch NaN und unendlich aus
+        raise ValueError("Zahl ausserhalb des erlaubten Bereichs")
+    return x
+
+
+def _card(x):
+    if isinstance(x, bool) or not isinstance(x, int) or not 2 <= x <= 11:
+        raise ValueError("Ungueltige Karte")
+    return x
+
+
+def clean_snapshot(data):
+    """Prueft einen gespeicherten Stand streng (er kommt aus der Adresszeile oder einer Datei = nicht vertrauenswuerdig)."""
+    if not isinstance(data, dict):
+        raise ValueError("Kein gueltiger Spielstand")
+    out = {}
+    for key in ("boxes", "start_boxes"):
+        lst = data.get(key)
+        if not isinstance(lst, list) or not 1 <= len(lst) <= 60:
+            raise ValueError("Boxen ungueltig")
+        out[key] = [_num(x, 0.01, 1e7) for x in lst]
+    out["start_balance"] = _num(data.get("start_balance"), 0.01, 1e9)
+    out["balance"] = _num(data.get("balance"))
+    out["cycle_start"] = _num(data.get("cycle_start"))
+    dealer = data.get("dealer")
+    out["dealer"] = None if dealer is None else _card(dealer)
+    player = data.get("player")
+    if not isinstance(player, list) or len(player) > 12:
+        raise ValueError("Spielerkarten ungueltig")
+    out["player"] = [_card(c) for c in player]
+    if data.get("decision") not in DECISIONS:
+        raise ValueError("Entscheidung ungueltig")
+    out["decision"] = data["decision"]
+    rounds = data.get("rounds")
+    if not isinstance(rounds, list) or len(rounds) > 30:
+        raise ValueError("Runden ungueltig")
+    clean_rounds = []
+    for r in rounds:
+        if not isinstance(r, dict) or r.get("tag") not in TAGS:
+            raise ValueError("Runde ungueltig")
+        n = r.get("n")
+        if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 1000000:
+            raise ValueError("Rundennummer ungueltig")
+        clean_rounds.append({"n": n, "net": _num(r.get("net")), "tag": r["tag"]})
+    out["rounds"] = clean_rounds
+    log = data.get("log")
+    if not isinstance(log, list) or len(log) > 30 or any(not isinstance(x, str) or len(x) > 200 for x in log):
+        raise ValueError("Verlauf ungueltig")
+    out["log"] = list(log)
+    return out
+
+
+def encode_state(state):
+    raw = json.dumps(snapshot(state), separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(zlib.compress(raw, 9)).decode("ascii").rstrip("=")
+
+
+def decode_state(text):
+    """Text aus der Adresszeile -> geprueftes Dict. Wirft ValueError bei allem, was nicht passt."""
+    if not isinstance(text, str) or not text or len(text) > MAX_SAVE_CHARS:
+        raise ValueError("Kein Spielstand")
+    try:
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+        dec = zlib.decompressobj()
+        data = dec.decompress(raw, 200000)
+        if dec.unconsumed_tail:
+            raise ValueError("Spielstand zu gross")
+        return clean_snapshot(json.loads(data.decode("utf-8")))
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError("Spielstand nicht lesbar") from e
+
+
+def restore_state(state, data):
+    """Uebernimmt einen geprueften Stand (clean_snapshot) in den laufenden Zustand."""
+    for key in ("boxes", "start_boxes", "start_balance", "balance", "cycle_start", "dealer",
+                "player", "decision", "rounds", "log"):
+        state[key] = data[key]
+    state["history"] = []
+
+
+# ---------------------------------------------------------------- Runden-Leiste
+
+STRIP_SLOTS = 10
+
+
+def short_money(x):
+    sign = "+" if x > 1e-9 else "-" if x < -1e-9 else "±"
+    return sign + fmt(abs(x)).replace(",-", "")
+
+
+def rounds_strip_html(rounds, slots=STRIP_SLOTS):
+    """Kleine Boxen: gewonnen = gruen, verloren = rot, +-0 = grau. Zeigt die letzten `slots` Runden."""
+    shown = rounds[-slots:]
+    cells = []
+    for r in shown:
+        cls = "win" if r["net"] > 1e-9 else "loss" if r["net"] < -1e-9 else "push"
+        tag = f"<span class='t'>{r['tag']}</span>" if r["tag"] else ""
+        cells.append(f"<div class='bj-r {cls}'><span class='n'>R{r['n']}</span>"
+                     f"<span class='v'>{short_money(r['net'])}</span>{tag}</div>")
+    next_n = (shown[-1]["n"] if shown else 0) + 1
+    for i in range(slots - len(shown)):
+        cls = "empty now" if i == 0 else "empty"
+        cells.append(f"<div class='bj-r {cls}'><span class='n'>R{next_n + i}</span></div>")
+    return "<div class='bj-rounds'>" + "".join(cells) + "</div>"
 
 
 # ---------------------------------------------------------------- Oberflaeche
@@ -382,6 +530,17 @@ CSS = """
 .bj-box{min-width:52px;height:60px;padding:0 6px;border-radius:8px;background:#15607f;color:#fff;display:flex;
   align-items:center;justify-content:center;font-size:1.2rem;font-weight:700;border:2px solid #0b3a4d}
 .bj-title{font-weight:700;font-size:1.1rem;text-align:center;margin-bottom:2px}
+.bj-rounds{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin:4px 0 10px 0}
+.bj-r{height:52px;border-radius:7px;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;color:#fff;font-size:.72rem;line-height:1.2;position:relative;border:2px solid transparent}
+.bj-r .n{opacity:.85;font-weight:600}
+.bj-r .v{font-weight:700;font-size:.8rem}
+.bj-r .t{position:absolute;top:-8px;right:-4px;background:#222;color:#fff;border-radius:6px;padding:0 4px;font-size:.6rem}
+.bj-r.win{background:#2e8b57}
+.bj-r.loss{background:#d9534f}
+.bj-r.push{background:#8a9aa3}
+.bj-r.empty{background:#e9eef1;color:#9aa7ae;border:2px dashed #b8c4ca}
+.bj-r.now{border-color:#e08a00;color:#b36b00}
 </style>
 """
 
@@ -422,6 +581,13 @@ def main():
     if "boxes" not in ss:
         for k, v in new_state(DEFAULT_START, DEFAULT_BOXES).items():
             ss[k] = v
+        saved = st.query_params.get("s")
+        if saved:
+            try:
+                restore_state(ss, decode_state(saved))
+                ss["msg"] = "Spielstand wiederhergestellt."
+            except ValueError:
+                pass
 
     def btn_row():
         """Horizontale, umbrechende Zeile für Buttons (fällt bei alten Versionen auf normal zurück)."""
@@ -444,6 +610,16 @@ def main():
         for k, v in new_state(float(ss["cfg_start"]), boxes).items():
             ss[k] = v
         ss["msg"] = "Neu gestartet."
+
+    def load_file():
+        f = ss.get("upl")
+        if f is None:
+            return
+        try:
+            restore_state(ss, clean_snapshot(json.loads(f.getvalue().decode("utf-8"))))
+            ss["msg"] = "Spielstand aus Datei geladen."
+        except Exception:
+            ss["msg"] = "Die Datei konnte nicht gelesen werden."
 
     def set_dealer(v):
         set_dealer_card(ss, v, das=ss.get("cfg_das", True), surrender=ss.get("cfg_surr", False),
@@ -475,7 +651,15 @@ def main():
         st.text_input("Start-Boxen", value="10,10", key="cfg_boxes")
         limit = st.number_input("Tischlimit (Einsatz pro Hand)", min_value=0, value=500, step=50)
         stop_loss = st.number_input("Verlustlimit (ab Startbetrag)", min_value=0, value=50, step=10)
+        round_limit = st.number_input("Rundenlimit pro Sitzung (0 = aus)", min_value=0, value=0, step=5)
         st.button("Neu starten (Einstellungen übernehmen)", on_click=do_reset)
+        st.divider()
+        st.subheader("Spielstand")
+        st.caption("Der Stand wird automatisch in der Adresszeile gespeichert. Seite neu laden ist ok, "
+                   "nur die Adresse nicht ohne den Anhang öffnen. Für ein anderes Gerät: als Datei sichern.")
+        st.download_button("Spielstand als Datei sichern", data=json.dumps(snapshot(ss), indent=1),
+                           file_name="blackjack_spielstand.json", mime="application/json")
+        st.file_uploader("Spielstand aus Datei laden", type=["json"], key="upl", on_change=load_file)
 
     st.markdown(CSS, unsafe_allow_html=True)
     c_dealer, c_player, c_bet = st.columns(3)
@@ -540,6 +724,7 @@ def main():
                  f"Im Spiel: **{fmt(in_play)}**")
         st.caption(f"Kontostand inkl. Einsatz: {fmt(ss['balance'])} "
                    f"({'+' if diff >= 0 else ''}{fmt(diff)} seit Start)")
+        st.markdown(rounds_strip_html(ss["rounds"]), unsafe_allow_html=True)
         boxes_html = "".join(f"<div class='bj-box'>{fmt(b).replace(',-', '')}</div>" for b in ss["boxes"])
         st.markdown(f"<div class='bj-row'>{boxes_html}</div>", unsafe_allow_html=True)
         st.markdown(f"<div style='font-size:1.3rem;font-weight:700'>Einsatz laut Boxen: {fmt(bet)}</div>",
@@ -578,10 +763,18 @@ def main():
             st.success(ss["msg"])
         for w in warnings_for(ss, stake, bet, limit, stop_loss):
             st.warning(w)
+        played = ss["rounds"][-1]["n"] if ss["rounds"] else 0
+        if round_limit and played >= round_limit:
+            st.warning(f"Rundenlimit erreicht ({played} von {round_limit}). Zeit für eine Pause!")
         if ss["log"]:
             with st.expander("Verlauf (letzte 10 Runden)"):
                 for line in reversed(ss["log"][-10:]):
-                    st.write(line)
+                    st.text(line)
+
+    # ---- Automatisch speichern (Adresszeile)
+    encoded = encode_state(ss)
+    if st.query_params.get("s") != encoded:
+        st.query_params["s"] = encoded
 
 
 if __name__ == "__main__":
