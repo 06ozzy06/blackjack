@@ -261,13 +261,36 @@ def play_round(state, results=None):
     state["decision"] = "normal"
 
 
+def auto_blackjack(state):
+    """Zeigt der Dealer keine 10 und kein Ass, kann er kein Blackjack haben: dein Blackjack gewinnt sofort (3:2)."""
+    if (len(state["player"]) == 2 and hand_value(state["player"])[0] == 21
+            and state["dealer"] and state["dealer"] not in (10, 11)):
+        state["decision"] = "normal"
+        play_round(state, ["blackjack"])
+        state["msg"] = "BLACKJACK - automatisch als Gewinn (3:2) gebucht. " + state["msg"]
+        return True
+    return False
+
+
 def add_player_card(state, v, das=True, surrender=False):
-    """Karte zur Spielerhand hinzufuegen. Bei Bust (ueber 21) wird die Hand sofort als Verloren gebucht."""
+    """Karte zur Spielerhand hinzufuegen. Bust (ueber 21) wird sofort als Verloren gebucht,
+    Blackjack gegen eine Dealer-Karte ohne 10/Ass sofort als Gewinn."""
     state["player"] = state["player"] + [v]
     total, _ = hand_value(state["player"])
     if total > 21 and state.get("decision", "normal") in ("normal", "double"):
         play_round(state, ["loss"])
         state["msg"] = "BUST - automatisch als Verloren gebucht. " + state["msg"]
+        return True
+    if auto_blackjack(state):
+        return True
+    state["decision"] = default_decision(state, das=das, surrender=surrender)
+    return False
+
+
+def set_dealer_card(state, v, das=True, surrender=False):
+    """Dealer-Karte setzen (falls dein Blackjack schon dasteht, wird es gleich gebucht)."""
+    state["dealer"] = v
+    if auto_blackjack(state):
         return True
     state["decision"] = default_decision(state, das=das, surrender=surrender)
     return False
@@ -388,8 +411,7 @@ def main():
         ss["msg"] = "Neu gestartet."
 
     def set_dealer(v):
-        ss["dealer"] = v
-        sync_decision()
+        set_dealer_card(ss, v, das=ss.get("cfg_das", True), surrender=ss.get("cfg_surr", False))
 
     def add_card(v):
         add_player_card(ss, v, das=ss.get("cfg_das", True), surrender=ss.get("cfg_surr", False))
@@ -459,7 +481,7 @@ def main():
             st.write(f"Deine Hand: **{total}**{' (soft)' if soft else ''}  |  {result['info']}")
             st.caption("Insurance und Side Bets: immer Nein.")
 
-        st.caption("Deine Karten antippen (10 = auch Bube, Dame, König). Bust wird automatisch als Verloren gebucht:")
+        st.caption("Deine Karten antippen (10 = auch Bube, Dame, König). Bust wird automatisch als Verloren gebucht, Blackjack automatisch als Gewinn, wenn der Dealer keine 10 oder kein Ass zeigt:")
         with btn_row():
             for lab, v in CARD_CHOICES:
                 st.button(lab, key=f"p{v}", on_click=add_card, args=(v,))
